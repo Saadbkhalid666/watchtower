@@ -1,0 +1,22 @@
+{
+  "name": "watchtower-agent",
+  "version": "1.0.0",
+  "description": "Standalone lightweight local CCTV agent for WATCHTOWER",
+  "private": true,
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "diagnose": "node diagnose.js",
+    "bridge:selftest": "node bridge/test/selftest.js",
+    "bridge:discover": "node bridge/cli.js discover",
+    "bridge:compat": "node bridge/cli.js compat",
+    "bridge:probe": "node bridge/cli.js probe",
+    "bridge:serve": "node bridge/cli.js serve",
+    "bridge:capture": "node bridge/cli.js capture"
+  },
+  "engines": {
+    "node": ">=18.17.0"
+  },
+  "dependencies": {}
+}
