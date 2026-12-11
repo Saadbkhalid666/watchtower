@@ -1,29 +1,46 @@
 
 /**
- * Resolves a browser-playable camera stream.
+ * Resolves a browser-playable stream for a camera.
  *
- * Supported types:
- * - mjpeg: rendered through an img element
- * - video: browser-native video URL
- * - fmp4: fragmented MP4 through Media Source Extensions
+ * Supported stream types:
+ * - mjpeg: <img>
+ * - video: native browser video playback
+ * - fmp4: fragmented MP4 using Media Source Extensions
+ *
+ * A manually configured stream endpoint takes precedence over
+ * the URL reported by the local camera agent.
  */
 export function resolveStream(camera, reported, state) {
   if (state !== 'online') {
-    return { url: null, type: 'none' };
+    return {
+      url: null,
+      type: 'none',
+    };
   }
 
-  // Preserve manually configured endpoint precedence.
-  const url = camera.stream_endpoint || reported?.streamUrl || null;
+  const manualUrl = camera.stream_endpoint || null;
 
-  const type = camera.stream_endpoint
+  const url = manualUrl || reported?.streamUrl || null;
+
+  const type = manualUrl
     ? camera.stream_type
-    : reported?.streamType || camera.stream_type;
+    : reported?.streamType || camera.stream_type || 'none';
 
-  const supportedTypes = ['mjpeg', 'video', 'fmp4'];
+  const supportedTypes = [
+    'mjpeg',
+    'video',
+    'fmp4',
+  ];
 
   if (!url || !supportedTypes.includes(type)) {
-    return { url: null, type: 'none' };
+    return {
+      url: null,
+      type: 'none',
+    };
   }
 
-  return { url, type };
+  return {
+    url,
+    type,
+  };
 }

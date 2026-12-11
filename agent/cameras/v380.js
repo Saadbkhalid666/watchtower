@@ -1,40 +1,60 @@
+
 import { V380Bridge } from '../bridge/v380-bridge.js';
-import { BaseCamera, latencyToQuality, lanCheck, probeTcpPort, verifyHttpStream } from './base-camera.js';
+import {
+  BaseCamera,
+  latencyToQuality,
+  lanCheck,
+  probeTcpPort,
+  verifyHttpStream,
+} from './base-camera.js';
 
 /**
- * V380 Wi-Fi camera adapter (192.168.1.4, aliosthings, TCP port 8800).
+ * V380 Wi-Fi camera adapter.
  *
- * Port 8800 carries the proprietary Macrovideo/V380 binary protocol (often with
- * challenge-response auth and encrypted H.264 frames on newer AliOS-Things builds).
- * TCP reachability on 8800 confirms the camera service is online on the LAN, but
- * NEVER claims a video stream unless decoded browser-playable frames are verified.
+ * The local bridge receives H.264 access units and publishes fragmented MP4.
+ * The browser consumes that stream using Media Source Extensions (MSE).
+ *
+ * TCP reachability confirms LAN availability only. A video stream is reported
+ * only when the bridge has verified frames and published a usable URL.
  */
 export class V380Camera extends BaseCamera {
   constructor(opts) {
     super({ ...opts, model: 'V380' });
+
     this.port = opts.port || 8800;
+
     this.credentialIssue =
-      opts.bridgeConfig && !opts.bridgeConfig.enabled ? opts.bridgeConfig.credentialIssue : null;
-    // Local bridge: logs in with credentials that never leave this machine and verifies real JPEG frames.
+      opts.bridgeConfig && !opts.bridgeConfig.enabled
+        ? opts.bridgeConfig.credentialIssue
+        : null;
+
     this.bridge =
       opts.bridgeConfig?.enabled && !opts.streamUrl
-        ? new V380Bridge({ ...opts.bridgeConfig, host: opts.host, port: this.port }, opts.logger)
+        ? new V380Bridge(
+            {
+              ...opts.bridgeConfig,
+              host: opts.host,
+              port: this.port,
+            },
+            opts.logger,
+          )
         : null;
   }
 
   async initialize() {
     await super.initialize();
-    if (this.bridge) await this.bridge.start();
-    this.logger?.info(
-      'V380 adapter configured (TCP service probe; stream remains unavailable until frames are verified)',
-      {
-        id: this.id,
-        host: this.host,
-        port: this.port,
-        bridgeEnabled: Boolean(this.bridge),
-        credentialIssue: this.credentialIssue || null,
-      },
-    );
+
+    if (this.bridge) {
+      await this.bridge.start();
+    }
+
+    this.logger?.info('V380 adapter initialized', {
+      id: this.id,
+      host: this.host,
+      port: this.port,
+      bridgeEnabled: Boolean(this.bridge),
+      credentialIssue: this.credentialIssue || null,
+    });
   }
 
   async disconnect() {
@@ -44,10 +64,19 @@ export class V380Camera extends BaseCamera {
 
   async healthCheck() {
     const b = this.bridge?.getState();
-    // While the bridge holds a live session, don't open extra connections to the single-session camera.
-    const live = b?.sessionActive && b.lastFrameAt && Date.now() - b.lastFrameAt < 10000;
+
+    // Avoid opening another connection while the bridge owns a live session.
+    const live =
+      Boolean(b?.sessionActive) &&
+      Boolean(b?.lastFrameAt) &&
+      Date.now() - b.lastFrameAt < 10000;
+
     const tcp = live
-      ? { open: true, latencyMs: 0, reason: 'stream session active' }
+      ? {
+          open: true,
+          latencyMs: 0,
+          reason: 'stream session active',
+        }
       : await probeTcpPort(this.host, this.port, this.timeoutMs);
 
     let streamUrl = null;
@@ -55,9 +84,15 @@ export class V380Camera extends BaseCamera {
     let framesVerified = false;
     let streamDiag = null;
 
+    // Optional externally configured stream endpoint.
     if (tcp.open && this.configuredStreamUrl) {
-      const check = await verifyHttpStream(this.configuredStreamUrl, this.timeoutMs);
+      const check = await verifyHttpStream(
+        this.configuredStreamUrl,
+        this.timeoutMs,
+      );
+
       streamDiag = check.reason;
+
       if (check.ok) {
         streamUrl = this.configuredStreamUrl;
         streamType = check.streamType;
@@ -66,40 +101,59 @@ export class V380Camera extends BaseCamera {
     }
 
     let bridgeReason = null;
+
     if (tcp.open && b) {
       if (b.verified && b.publishedUrl) {
+        // The bridge publishes fragmented MP4 containing H.264.
         streamUrl = b.publishedUrl;
-        streamType = 'mjpeg';
+        streamType = 'fmp4';
         framesVerified = true;
       } else if (b.verified) {
         bridgeReason =
-          `V380 frames verified locally (${b.width}x${b.height} JPEG) but not published to the dashboard — set V380_PUBLIC_URL to an HTTPS tunnel (or V380_PUBLISH_LOCAL=true when viewing on this laptop)`;
-      } else if (['starting', 'connecting'].includes(b.phase)) {
+          `V380 H.264 frames verified locally (${b.width}x${b.height}), ` +
+          'but no published stream URL is available.';
+
+      } else if (
+        ['starting', 'connecting'].includes(b.phase)
+      ) {
         bridgeReason = 'V380 bridge is verifying the video stream…';
+
       } else if (b.phase === 'auth_rejected') {
-        bridgeReason = `V380 bridge failed: ${b.lastError} — fix V380_DEVICE_ID / V380_USERNAME / V380_PASSWORD in agent/.env`;
+        bridgeReason =
+          `V380 bridge authentication failed: ${b.lastError || 'credentials rejected'}. ` +
+          'Check V380_DEVICE_ID, V380_USERNAME and V380_PASSWORD in agent/.env.';
+
       } else if (b.phase === 'unsupported_codec') {
-        bridgeReason = `V380 bridge: ${b.lastError || 'camera does not send JPEG frames'}`;
+        bridgeReason =
+          `V380 bridge does not support the received stream: ${b.lastError || 'unsupported codec'}`;
+
       } else if (b.lastError) {
         bridgeReason = `V380 bridge failed: ${b.lastError}`;
+
       } else {
-        bridgeReason = 'V380 bridge: no verified frames yet';
+        bridgeReason = 'V380 bridge: waiting for verified H.264 frames';
       }
     }
 
     if (tcp.open) {
+      const verifiedAt = b?.verifiedAt
+        ? new Date(b.verifiedAt).toISOString()
+        : null;
+
       const reason =
-        framesVerified && b
-          ? `Verified MJPEG ${b.width}x${b.height} via local V380 bridge (frames verified ${new Date(b.verifiedAt).toISOString()})`
+        framesVerified && b?.publishedUrl
+          ? `Verified H.264 fMP4 ${b.width}x${b.height} via local V380 bridge` +
+            (verifiedAt ? ` (verified ${verifiedAt})` : '')
           : bridgeReason
             ? `TCP port ${this.port} open; ${bridgeReason}`
             : framesVerified
-              ? 'Verified local bridge stream available'
+              ? 'Verified configured video stream available'
               : streamDiag
-                ? `TCP port ${this.port} open (${tcp.latencyMs}ms), stream bridge failed: ${streamDiag}`
-                : `TCP port ${this.port} open (${tcp.latencyMs}ms); V380 binary video stream unverified/unavailable${
-                    this.credentialIssue ? ` (video bridge off: ${this.credentialIssue})` : ''
-                  }`;
+                ? `TCP port ${this.port} open (${tcp.latencyMs}ms), stream verification failed: ${streamDiag}`
+                : `TCP port ${this.port} open (${tcp.latencyMs}ms); video stream not verified` +
+                  (this.credentialIssue
+                    ? ` (bridge disabled: ${this.credentialIssue})`
+                    : '');
 
       return this._updateState({
         status: 'online',
@@ -115,14 +169,24 @@ export class V380Camera extends BaseCamera {
           protocolVerified: framesVerified || Boolean(b?.verified),
           framesVerified: framesVerified || Boolean(b?.verified),
           bridgePhase: b?.phase || null,
-          frameSize: b?.width ? `${b.width}x${b.height}` : null,
+          bridgeCodec: b?.codec || null,
+          codecString: b?.codecString || null,
+          frameSize: b?.width
+            ? `${b.width}x${b.height}`
+            : null,
           deviceVersion: b?.deviceVersion ?? null,
+          published: Boolean(b?.publishedUrl),
           credentialIssue: this.credentialIssue || null,
         },
       });
     }
 
-    const ping = await lanCheck(this.host, this.mac, this.timeoutMs);
+    const ping = await lanCheck(
+      this.host,
+      this.mac,
+      this.timeoutMs,
+    );
+
     const reason = ping.reachable
       ? `Host ${this.host} reachable (${ping.rttMs}ms), but V380 TCP port ${this.port} is closed (${tcp.reason})`
       : `Host ${this.host} unreachable on LAN (TCP ${this.port}: ${tcp.reason})`;
@@ -141,6 +205,7 @@ export class V380Camera extends BaseCamera {
         tcpReason: tcp.reason,
         protocolVerified: false,
         framesVerified: false,
+        bridgePhase: b?.phase || null,
         credentialIssue: this.credentialIssue || null,
       },
     });
