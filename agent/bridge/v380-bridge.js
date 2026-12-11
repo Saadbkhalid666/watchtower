@@ -577,43 +577,101 @@ export class V380Bridge extends EventEmitter {
    * New viewers wait for the next IDR frame. This ensures
    * every viewer starts with a decodable video segment.
    */
+  
+  _flushViewer(viewer) {
+    if (
+      viewer.closed ||
+      viewer.blocked ||
+      viewer.res.destroyed ||
+      viewer.res.writableEnded
+    ) {
+      return;
+    }
+
+    while (viewer.queue.length > 0) {
+      const chunk = viewer.queue.shift();
+
+      viewer.queuedBytes -= chunk.length;
+
+      try {
+        const canContinue = viewer.res.write(chunk);
+
+        if (!canContinue) {
+          viewer.blocked = true;
+
+          viewer.res.once('drain', () => {
+            viewer.blocked = false;
+            this._flushViewer(viewer);
+          });
+
+          return;
+        }
+      } catch (error) {
+        this.log?.warn('V380 viewer write failed', {
+          error: error.message,
+        });
+
+        viewer.res.destroy();
+        return;
+      }
+    }
+  }
+
+  _queueViewer(viewer, chunk) {
+    if (
+      viewer.closed ||
+      viewer.res.destroyed ||
+      viewer.res.writableEnded
+    ) {
+      return;
+    }
+
+    viewer.queue.push(chunk);
+    viewer.queuedBytes += chunk.length;
+
+    // Protect the agent from an excessively slow browser.
+    if (viewer.queuedBytes > 8 * 1024 * 1024) {
+      this.log?.warn('V380 viewer exceeded stream buffer limit', {
+        queuedBytes: viewer.queuedBytes,
+      });
+
+      viewer.res.destroy();
+      return;
+    }
+
+    this._flushViewer(viewer);
+  }
+
   _fanoutMp4(fragment, isSync) {
     if (!this.initSegment) return;
 
     for (const viewer of this.viewers) {
-      if (!viewer.ready || viewer.res.writableEnded) continue;
+      if (
+        viewer.closed ||
+        viewer.res.destroyed ||
+        viewer.res.writableEnded
+      ) {
+        continue;
+      }
 
       if (!viewer.started) {
         if (!isSync) continue;
 
-        try {
-          viewer.res.write(this.initSegment);
-          viewer.res.write(fragment);
-          viewer.started = true;
-          viewer.startedAt = Date.now();
+        viewer.started = true;
+        viewer.startedAt = Date.now();
 
-          clearTimeout(viewer.startTimer);
-        } catch {
-          viewer.res.destroy();
-        }
+        clearTimeout(viewer.startTimer);
+
+        this._queueViewer(viewer, this.initSegment);
+        this._queueViewer(viewer, fragment);
 
         continue;
       }
 
-      // Never silently drop a fragment: missing an H.264
-      // access unit can corrupt subsequent decoding.
-      if (viewer.res.writableNeedDrain) {
-        viewer.res.destroy();
-        continue;
-      }
-
-      try {
-        viewer.res.write(fragment);
-      } catch {
-        viewer.res.destroy();
-      }
+      this._queueViewer(viewer, fragment);
     }
   }
+
 
   async _handle(req, res) {
     const url = new URL(req.url, 'http://bridge');
@@ -691,24 +749,35 @@ export class V380Bridge extends EventEmitter {
     if (res.destroyed || res.writableEnded) return;
 
     const viewer = {
-      res,
-      ready: true,
-      started: false,
-      startedAt: null,
-      startTimer: null,
-    };
+  res,
+  ready: true,
+  started: false,
+  startedAt: null,
+  startTimer: null,
+  queue: [],
+  queuedBytes: 0,
+  blocked: false,
+  closed: false,
+};
 
     this.viewers.add(viewer);
 
     clearTimeout(this._idleTimer);
 
-    const leave = () => {
-      clearTimeout(viewer.startTimer);
+   const leave = () => {
+  if (viewer.closed) return;
 
-      if (this.viewers.delete(viewer) && !this.viewers.size) {
-        this._scheduleIdle();
-      }
-    };
+  viewer.closed = true;
+
+  clearTimeout(viewer.startTimer);
+
+  viewer.queue.length = 0;
+  viewer.queuedBytes = 0;
+
+  if (this.viewers.delete(viewer) && !this.viewers.size) {
+    this._scheduleIdle();
+  }
+};
 
     res.on('close', leave);
     res.on('error', leave);

@@ -19,9 +19,6 @@ const FMP4_MIME = 'video/mp4; codecs="avc1.4de028"';
 const FIRST_FRAME_TIMEOUT = 25000;
 const MAX_BOX_SIZE = 128 * 1024 * 1024;
 
-/**
- * Builds a stream URL with optional quality and reconnect parameters.
- */
 function buildSrc(url, quality, nonce) {
   try {
     const u = new URL(url);
@@ -40,9 +37,6 @@ function buildSrc(url, quality, nonce) {
   }
 }
 
-/**
- * Concatenates Uint8Array values.
- */
 function concatBytes(parts) {
   const length = parts.reduce(
     (total, part) => total + part.length,
@@ -60,9 +54,6 @@ function concatBytes(parts) {
   return result;
 }
 
-/**
- * Reads an unsigned 32-bit big-endian integer.
- */
 function readU32(bytes, offset) {
   return (
     bytes[offset] * 0x1000000 +
@@ -72,16 +63,6 @@ function readU32(bytes, offset) {
   );
 }
 
-/**
- * Reads a complete ISO BMFF box.
- *
- * Handles:
- * - Normal 8-byte headers
- * - Extended 16-byte headers
- * - Incomplete network chunks
- *
- * A box is never returned until its entire payload is available.
- */
 function extractBoxes(buffer) {
   const boxes = [];
   let offset = 0;
@@ -99,25 +80,18 @@ function extractBoxes(buffer) {
     let headerSize = 8;
 
     if (size === 1) {
-      if (offset + 16 > buffer.length) {
-        break;
-      }
+      if (offset + 16 > buffer.length) break;
 
       const high = readU32(buffer, offset + 8);
       const low = readU32(buffer, offset + 12);
 
-      const extendedSize =
-        high * 0x100000000 + low;
+      size = high * 0x100000000 + low;
+      headerSize = 16;
 
-      if (!Number.isSafeInteger(extendedSize)) {
+      if (!Number.isSafeInteger(size)) {
         throw new Error('MP4 box is too large');
       }
-
-      size = extendedSize;
-      headerSize = 16;
     } else if (size === 0) {
-      // A size-zero box extends to the end of the stream.
-      // This indefinite form is not expected from our bridge.
       break;
     }
 
@@ -129,9 +103,7 @@ function extractBoxes(buffer) {
       throw new Error(`MP4 box exceeds size limit: ${type}`);
     }
 
-    if (offset + size > buffer.length) {
-      break;
-    }
+    if (offset + size > buffer.length) break;
 
     boxes.push({
       type,
@@ -170,14 +142,6 @@ const PLACEHOLDER = {
   ],
 };
 
-/**
- * Reusable camera player.
- *
- * Playback methods:
- * - MJPEG: HTML image
- * - Native video: HTML video
- * - fMP4: Media Source Extensions
- */
 export default function VideoPlayer({
   camera,
   className = '',
@@ -209,18 +173,12 @@ export default function VideoPlayer({
       )
     : null;
 
-  /**
-   * Reset player state whenever the stream changes.
-   */
   useEffect(() => {
     setPhase('loading');
     setTries(0);
     reported.current = false;
   }, [live.streamUrl, live.streamType]);
 
-  /**
-   * Release MJPEG connections when unmounting.
-   */
   useEffect(() => {
     const mediaRef = media;
 
@@ -231,9 +189,6 @@ export default function VideoPlayer({
     };
   }, []);
 
-  /**
-   * Track fullscreen state.
-   */
   useEffect(() => {
     const handleFullscreen = () => {
       setFull(
@@ -254,13 +209,8 @@ export default function VideoPlayer({
     };
   }, []);
 
-  /**
-   * Existing automatic reconnect behavior.
-   */
   useEffect(() => {
-    if (phase !== 'error') {
-      return;
-    }
+    if (phase !== 'error') return;
 
     if (auto && tries < maxAttempts) {
       const timer = setTimeout(() => {
@@ -302,27 +252,16 @@ export default function VideoPlayer({
   }, []);
 
   /**
-   * Fragmented MP4 / H.264 playback using MSE.
-   *
-   * The bridge sends an indefinite HTTP response containing:
-   * ftyp + moov + repeated moof + mdat pairs.
-   *
-   * Network read boundaries are arbitrary, so we parse complete
-   * ISO BMFF boxes before passing data to SourceBuffer.
+   * fMP4 / H.264 playback using Media Source Extensions.
    */
   useEffect(() => {
-    if (
-      !src ||
-      live.streamType !== 'fmp4'
-    ) {
+    if (!src || live.streamType !== 'fmp4') {
       return;
     }
 
     const video = media.current;
 
-    if (!video) {
-      return;
-    }
+    if (!video) return;
 
     if (
       typeof window === 'undefined' ||
@@ -334,7 +273,7 @@ export default function VideoPlayer({
 
     if (!MediaSource.isTypeSupported(FMP4_MIME)) {
       console.error(
-        'This browser does not support the V380 H.264 codec:',
+        'Browser does not support codec:',
         FMP4_MIME,
       );
 
@@ -358,19 +297,24 @@ export default function VideoPlayer({
     let pendingMoof = null;
 
     let sourceBufferQueue = [];
+
     let stopped = false;
     let fatal = false;
 
     let firstFrameTimer = null;
 
+    let playbackStarted = false;
+    let playbackStarting = false;
+    let initialSeekDone = false;
+
     const cleanupListeners = [];
 
     const fail = (error) => {
-      if (stopped || fatal) {
-        return;
-      }
+      if (stopped || fatal) return;
 
       fatal = true;
+
+      clearTimeout(firstFrameTimer);
 
       console.error(
         'V380 MSE playback error:',
@@ -381,16 +325,11 @@ export default function VideoPlayer({
 
       controller.abort();
 
-      try {
-        reader?.cancel();
-      } catch {
-        // Stream may already be closed.
+      if (reader) {
+        reader.cancel().catch(() => {});
       }
     };
 
-    /**
-     * Adds an event listener and records its cleanup.
-     */
     const listen = (target, event, handler) => {
       target.addEventListener(event, handler);
 
@@ -400,21 +339,91 @@ export default function VideoPlayer({
     };
 
     /**
-     * Appends queued segments sequentially.
+     * Start playback at the actual buffered timestamp.
      *
-     * SourceBuffer allows only one active append/remove operation.
+     * The bridge's tfdt can start at a non-zero timestamp.
+     * For example, the first buffered range might start at 375s,
+     * while the video element's initial currentTime is 0.
      */
+    const tryStartPlayback = async () => {
+      if (
+        stopped ||
+        fatal ||
+        playbackStarted ||
+        playbackStarting ||
+        !video.buffered.length
+      ) {
+        return;
+      }
+
+      try {
+        const start = video.buffered.start(0);
+        const end = video.buffered.end(0);
+
+        if (end - start < 0.1) return;
+
+        // Seek once to the actual beginning of the buffered range.
+        if (!initialSeekDone) {
+          initialSeekDone = true;
+
+          console.log('V380 initial buffer:', {
+            start,
+            end,
+            currentTime: video.currentTime,
+          });
+
+          video.currentTime = start + 0.05;
+        }
+
+        // Wait until the browser has data available at this position.
+        if (
+          video.readyState <
+          HTMLMediaElement.HAVE_CURRENT_DATA
+        ) {
+          return;
+        }
+
+        playbackStarting = true;
+
+        await video.play();
+
+        if (stopped || fatal) return;
+
+        playbackStarted = true;
+
+        clearTimeout(firstFrameTimer);
+
+        console.log('V380 playback started:', {
+          currentTime: video.currentTime,
+          bufferedStart: start,
+          bufferedEnd: end,
+          readyState: video.readyState,
+        });
+
+      } catch (error) {
+        if (
+          !stopped &&
+          !fatal &&
+          error?.name !== 'AbortError'
+        ) {
+          console.error(
+            'V380 playback start failed:',
+            error,
+          );
+        }
+      } finally {
+        playbackStarting = false;
+      }
+    };
+
     const pumpQueue = () => {
       if (
         stopped ||
         fatal ||
         !sourceBuffer ||
-        sourceBuffer.updating
+        sourceBuffer.updating ||
+        sourceBufferQueue.length === 0
       ) {
-        return;
-      }
-
-      if (sourceBufferQueue.length === 0) {
         return;
       }
 
@@ -422,9 +431,8 @@ export default function VideoPlayer({
 
       try {
         sourceBuffer.appendBuffer(next);
-
-        // Remove only after appendBuffer succeeds.
         sourceBufferQueue.shift();
+
       } catch (error) {
         if (error?.name === 'QuotaExceededError') {
           try {
@@ -437,11 +445,10 @@ export default function VideoPlayer({
               const start =
                 sourceBuffer.buffered.start(0);
 
-              const end =
-                Math.min(
-                  currentTime - 30,
-                  sourceBuffer.buffered.end(0),
-                );
+              const end = Math.min(
+                currentTime - 30,
+                sourceBuffer.buffered.end(0),
+              );
 
               if (end > start) {
                 sourceBuffer.remove(start, end);
@@ -449,7 +456,7 @@ export default function VideoPlayer({
               }
             }
           } catch {
-            // Fall through to the normal failure handler.
+            // Continue to normal error handling.
           }
         }
 
@@ -457,36 +464,23 @@ export default function VideoPlayer({
       }
     };
 
-    /**
-     * Queues data for sequential SourceBuffer appending.
-     */
     const enqueue = (bytes) => {
-      if (stopped || fatal) {
-        return;
-      }
+      if (stopped || fatal) return;
 
       sourceBufferQueue.push(bytes);
-
       pumpQueue();
     };
 
-    /**
-     * Processes complete top-level MP4 boxes.
-     */
     const processBoxes = (boxes) => {
       for (const box of boxes) {
-        if (stopped || fatal) {
-          return;
-        }
+        if (stopped || fatal) return;
 
         if (box.type === 'ftyp') {
           initFtyp = box.data;
-
         } else if (box.type === 'moov') {
           initMoov = box.data;
         }
 
-        // The initialization segment must be appended first.
         if (
           !initAppended &&
           initFtyp &&
@@ -511,7 +505,7 @@ export default function VideoPlayer({
         ) {
           if (!initAppended) {
             throw new Error(
-              'Received media fragment before MP4 initialization segment',
+              'Received media fragment before initialization segment',
             );
           }
 
@@ -527,9 +521,6 @@ export default function VideoPlayer({
       }
     };
 
-    /**
-     * Parse bytes incrementally.
-     */
     const consumeBytes = (chunk) => {
       pendingBytes = concatBytes([
         pendingBytes,
@@ -543,16 +534,11 @@ export default function VideoPlayer({
       processBoxes(parsed.boxes);
     };
 
-    /**
-     * Starts the MSE connection.
-     */
     const start = async () => {
       try {
         mediaSource = new MediaSource();
 
-        objectUrl = URL.createObjectURL(
-          mediaSource,
-        );
+        objectUrl = URL.createObjectURL(mediaSource);
 
         video.muted = true;
         video.playsInline = true;
@@ -560,22 +546,11 @@ export default function VideoPlayer({
         video.preload = 'auto';
 
         video.src = objectUrl;
-
         video.load();
 
-        /**
-         * Wait until the MediaSource is open.
-         */
         if (mediaSource.readyState !== 'open') {
           await new Promise((resolve, reject) => {
-            const onOpen = () => {
-              cleanupListeners.forEach((cleanup) => {
-                // Other listeners are not removed here.
-                // This is intentionally a no-op for them.
-              });
-
-              resolve();
-            };
+            const onOpen = () => resolve();
 
             const onError = () => {
               reject(
@@ -609,9 +584,7 @@ export default function VideoPlayer({
           });
         }
 
-        if (stopped) {
-          return;
-        }
+        if (stopped) return;
 
         sourceBuffer = mediaSource.addSourceBuffer(
           FMP4_MIME,
@@ -619,48 +592,51 @@ export default function VideoPlayer({
 
         sourceBuffer.mode = 'segments';
 
-        listen(
-          sourceBuffer,
-          'updateend',
-          () => {
-            pumpQueue();
+        listen(sourceBuffer, 'updateend', () => {
+          pumpQueue();
+          tryStartPlayback();
+        });
 
-            if (
-              !video.paused &&
-              video.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA
-            ) {
-              ready();
-            }
-          },
-        );
+        listen(sourceBuffer, 'error', () => {
+          fail(
+            new Error(
+              'SourceBuffer reported a decoding error',
+            ),
+          );
+        });
 
-        listen(
-          sourceBuffer,
-          'error',
-          () => {
-            fail(
-              new Error('SourceBuffer reported a decoding error'),
-            );
-          },
-        );
+        listen(video, 'loadeddata', () => {
+          tryStartPlayback();
+        });
 
-        /**
-         * Fail if the camera never delivers its first playable frame.
-         */
+        listen(video, 'canplay', () => {
+          tryStartPlayback();
+        });
+
+        listen(video, 'playing', () => {
+          if (stopped || fatal) return;
+
+          playbackStarted = true;
+
+          clearTimeout(firstFrameTimer);
+
+          ready();
+        });
+
         firstFrameTimer = setTimeout(() => {
           if (
             !stopped &&
-            video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA
+            !fatal &&
+            !playbackStarted
           ) {
             fail(
-              new Error('Timed out waiting for the first video frame'),
+              new Error(
+                'Timed out waiting for the first video frame',
+              ),
             );
           }
         }, FIRST_FRAME_TIMEOUT);
 
-        /**
-         * Fetch the bridge stream.
-         */
         const response = await fetch(src, {
           method: 'GET',
           cache: 'no-store',
@@ -694,9 +670,6 @@ export default function VideoPlayer({
 
         reader = response.body.getReader();
 
-        /**
-         * Read indefinitely until the bridge closes or an error occurs.
-         */
         while (!stopped && !fatal) {
           const { value, done } = await reader.read();
 
@@ -714,9 +687,11 @@ export default function VideoPlayer({
             consumeBytes(value);
           }
         }
+
       } catch (error) {
         if (
           !stopped &&
+          !fatal &&
           error?.name !== 'AbortError'
         ) {
           fail(error);
@@ -733,10 +708,8 @@ export default function VideoPlayer({
 
       controller.abort();
 
-      try {
-        reader?.cancel();
-      } catch {
-        // Ignore already closed reader.
+      if (reader) {
+        reader.cancel().catch(() => {});
       }
 
       cleanupListeners.forEach((cleanup) => {
@@ -778,9 +751,6 @@ export default function VideoPlayer({
     ready,
   ]);
 
-  /**
-   * Manual retry.
-   */
   const retry = () => {
     setTries(0);
     setNonce((n) => n + 1);
@@ -789,9 +759,6 @@ export default function VideoPlayer({
     refresh();
   };
 
-  /**
-   * Fullscreen toggle.
-   */
   const toggleFull = () => {
     if (document.fullscreenElement) {
       document.exitFullscreen();
@@ -863,7 +830,7 @@ export default function VideoPlayer({
         />
       )}
 
-      {/* Fragmented MP4 using Media Source Extensions */}
+      {/* Fragmented MP4 */}
       {src && live.streamType === 'fmp4' && (
         <video
           key={nonce}
@@ -879,10 +846,7 @@ export default function VideoPlayer({
 
       {/* Loading overlay */}
       {src && phase === 'loading' && (
-        <Overlay
-          icon={Loader2}
-          spin
-        >
+        <Overlay icon={Loader2} spin>
           <p className="text-sm text-ink2">
             {tries
               ? `Reconnecting… (${tries}/${maxAttempts})`
@@ -904,10 +868,7 @@ export default function VideoPlayer({
               : 'Could not load the stream.'}
           </p>
 
-          <Button
-            size="sm"
-            onClick={retry}
-          >
+          <Button size="sm" onClick={retry}>
             <RefreshCw className="h-3.5 w-3.5" />
             Retry
           </Button>
