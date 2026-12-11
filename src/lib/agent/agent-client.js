@@ -29,19 +29,37 @@ export async function getSnapshot() {
   return { cameras, agent, snapshot: buildSnapshot(cameras, agent) };
 }
 
+
 const STATES = ['online', 'offline', 'connecting'];
+
 function sanitize(s) {
-  const url = typeof s.streamUrl === 'string' && !checkStreamUrl(s.streamUrl) ? s.streamUrl : null;
-  const reason = typeof s.reason === 'string' && s.reason.trim() ? s.reason.trim().slice(0, 200) : null;
+  const url =
+    typeof s.streamUrl === 'string' && !checkStreamUrl(s.streamUrl)
+      ? s.streamUrl
+      : null;
+
+  const reason =
+    typeof s.reason === 'string' && s.reason.trim()
+      ? s.reason.trim().slice(0, 200)
+      : null;
+
+  const supportedTypes = ['mjpeg', 'video', 'fmp4'];
+
   return {
     id: String(s.id),
     status: STATES.includes(s.status) ? s.status : 'offline',
     streamUrl: url,
-    streamType: url && ['mjpeg', 'video'].includes(s.streamType) ? s.streamType : 'none',
-    quality: ['good', 'fair', 'poor'].includes(s.quality) ? s.quality : null,
+    streamType:
+      url && supportedTypes.includes(s.streamType)
+        ? s.streamType
+        : 'none',
+    quality: ['good', 'fair', 'poor'].includes(s.quality)
+      ? s.quality
+      : null,
     ...(reason ? { reason } : {}),
   };
 }
+
 
 export async function applyHeartbeat(body, { register = false } = {}) {
   if (typeof body.agentId !== 'string' || !/^[A-Za-z0-9_-]{3,64}$/.test(body.agentId)) throw new HttpError(422, 'agentId must be 3–64 chars (letters, digits, - _)');
