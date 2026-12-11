@@ -18,6 +18,7 @@ import { EventEmitter } from 'node:events';
 
 import { V380Session, V380Error } from './v380-protocol.js';
 import { toSample, buildInit, buildFragment, TIMESCALE } from './fmp4.js';
+import { parseSps } from './h264.js';
 
 const sha = (v) => crypto.createHash('sha256').update(String(v)).digest();
 
@@ -125,6 +126,7 @@ export class V380Bridge extends EventEmitter {
       codec: null,
       lastError: null,
       errorKind: null,
+      codecString:null,
     };
   }
 
@@ -221,17 +223,23 @@ export class V380Bridge extends EventEmitter {
       if (sample.sps) this.sps = sample.sps;
       if (sample.pps) this.pps = sample.pps;
 
-      if (this.sps && this.pps) {
-        this.initSegment = buildInit({
-          sps: this.sps,
-          pps: this.pps,
-          width: this.state.width || 1280,
-          height: this.state.height || 720,
-        });
+     if (this.sps && this.pps) {
+  const info = parseSps(this.sps);
 
-        this.codec = 'H.264';
-        this.state.codec = this.codec;
-      }
+  this.state.width = info.width;
+  this.state.height = info.height;
+  this.state.codecString = info.codec;
+
+  this.initSegment = buildInit({
+    sps: this.sps,
+    pps: this.pps,
+    width: info.width,
+    height: info.height,
+  });
+
+  this.codec = 'H.264';
+  this.state.codec = this.codec;
+}
 
       // No valid decoder configuration yet.
       if (!this.initSegment) return;
@@ -328,13 +336,19 @@ export class V380Bridge extends EventEmitter {
       password,
     } = this.cfg;
 
-    const s = new V380Session({
-      host,
-      port,
-      deviceId,
-      username,
-      password,
-    });
+   const s = new V380Session({
+  host,
+  port,
+  deviceId,
+  username,
+  password,
+
+  // This camera sends H.264, not JPEG.
+  // The protocol's original watchdog expects JPEG frames.
+  // Keep the session alive while our bridge handles H.264.
+  firstFrameMs: 3600000,
+  stallMs: 3600000,
+});
 
     s.on('info', (info) => {
       Object.assign(this.state, {
@@ -620,6 +634,7 @@ export class V380Bridge extends EventEmitter {
 
     if (url.pathname === '/health') {
       const state = this.getState();
+      
 
       res.writeHead(200, {
         'Content-Type': 'application/json',
@@ -637,6 +652,7 @@ export class V380Bridge extends EventEmitter {
         height: state.height,
         viewers: state.viewers,
         lastError: state.lastError,
+        codecString : state.codecString,
       }));
     }
 
