@@ -32,3 +32,32 @@ Thumbs.db
 coverage/
 dist/
 *.tsbuildinfo
+
+
+
+# Go build artifacts
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Go coverage
+coverage.txt
+coverage.out
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+
+# Temporary files
+tmp/
+temp/
+
+# Go vendor directory (only if not intentionally vendoring)
+# vendor/
